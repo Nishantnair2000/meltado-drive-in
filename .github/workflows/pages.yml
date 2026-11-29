@@ -1,7 +1,9 @@
-name: Deploy to GitHub Pages
+name: Check and deploy to GitHub Pages
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -11,11 +13,40 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  check:
+    name: Check the app
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check JavaScript files for errors
+        run: |
+          for f in public/*.js; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+
+      - name: Check config.js has the Supabase URL (not demo mode)
+        run: |
+          if ! grep -Eq 'SUPABASE_URL: *"https://[^"]+\.supabase\.co"' public/config.js; then
+            echo "::error file=public/config.js::No Supabase URL found. The live site would open in demo mode."
+            exit 1
+          fi
+
   deploy:
+    name: Deploy to GitHub Pages
+    needs: check
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

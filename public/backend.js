@@ -84,11 +84,12 @@
 
   const ERRORS = {
     CLOSED: "The cafe isn't taking drive-in orders right now. Please try again in a little while.",
-    OUT_OF_RANGE: "You seem to be outside our drive-in zone (500 m around the cafe). Please park closer and try again.",
+    OUT_OF_RANGE: "You seem to be outside our drive-in zone. Please park closer to the cafe and try again.",
     NO_LOCATION: "We need your location to find your car. Please allow location access and try again.",
     OTP_REQUIRED: "Please verify your phone number with the OTP before sending the order.",
     OTP_INVALID: "That OTP didn't work. Please check the code and try again.",
     ACTIVE_ORDER_EXISTS: "You already have 3 orders in progress. You can order again once one of them is received.",
+    LOOKUP_LIMIT: "Too many tries. Please wait 15 minutes, or ask a waiter for help.",
     NOT_OUT_FOR_DELIVERY: "You can confirm once the waiter is on the way with your order.",
     RATE_LIMIT: "Too many orders from this phone number recently. Please ask a waiter for help.",
     BAD_ITEMS: "Something is wrong with the items in your cart. Please refresh and try again.",
@@ -170,7 +171,25 @@
       },
       async getOrderStatus(id, token) {
         const o = load().find((x) => x.id === id && x.status_token === token);
-        return o ? { status: o.status, order_no: o.order_no } : null;
+        return o ? { status: o.status, order_no: o.order_no, created_at: o.created_at, items: o.items, est_total: o.est_total } : null;
+      },
+      async findMyOrders(p) {
+        await delay(300);
+        const s = settings();
+        const phone = normPhone(p.phone), last4 = String(p.car_last4 || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+        if (!/^[6-9]\d{9}$/.test(phone) || !/^[A-Z0-9]{4}$/.test(last4)) fail("BAD_DETAILS");
+        if (p.lat == null || p.lng == null) fail("NO_LOCATION");
+        if (!p.skipped_location && Geo.distanceM(s.cafe_lat, s.cafe_lng, p.lat, p.lng) > s.radius_m + s.gps_slack_m) fail("OUT_OF_RANGE");
+        const since15 = Date.now() - 15 * 60e3;
+        const tries = safeStore.get("meltado_demo_lookups", []).filter((a) => a.at > since15);
+        if (tries.filter((a) => !a.ok && (a.phone === phone || a.device_id === p.device_id)).length >= 5) fail("LOOKUP_LIMIT");
+        const since6h = Date.now() - 6 * 3600e3;
+        const found = load().filter((o) => o.phone === phone && o.car_last4 === last4 && Date.parse(o.created_at) > since6h)
+          .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+          .map((o) => ({ order_id: o.id, status_token: o.status_token, order_no: o.order_no, status: o.status, items: o.items, est_total: o.est_total, created_at: o.created_at }));
+        tries.push({ phone, device_id: p.device_id, ok: found.length > 0, at: Date.now() });
+        safeStore.set("meltado_demo_lookups", tries);
+        return found;
       },
       async confirmReceived(id, token) {
         const orders = load(); const o = orders.find((x) => x.id === id && x.status_token === token);
@@ -245,6 +264,12 @@
       async getOrderStatus(id, token) {
         return unwrap(await (await client()).rpc("get_order_status", { p_order_id: id, p_token: token }));
       },
+      async findMyOrders(p) {
+        return unwrap(await (await client()).rpc("find_my_orders", {
+          p_phone: normPhone(p.phone), p_car_last4: String(p.car_last4 || "").toUpperCase(),
+          p_lat: p.lat, p_lng: p.lng, p_device_id: p.device_id,
+        }));
+      },
       async confirmReceived(id, token) {
         return unwrap(await (await client()).rpc("confirm_received", { p_order_id: id, p_token: token }));
       },
@@ -271,6 +296,11 @@
         try { return !!unwrap(await c.rpc("is_staff")); } catch { return false; }
       },
       async staffSignOut() { await (await client()).auth.signOut(); },
+      // Fires if Supabase drops the login by itself (e.g. the refresh token could not be used).
+      onAuthLost(fn) {
+        client().then((c) => c.auth.onAuthStateChange((event, session) => { if (event === "SIGNED_OUT" || (!session && event !== "INITIAL_SESSION")) fn(); }))
+          .catch(() => {});
+      },
       async listOrders() {
         const since = new Date(Date.now() - 16 * 3600e3).toISOString();
         return unwrap(await (await client()).from("orders").select("*").gte("created_at", since).order("created_at", { ascending: true }));

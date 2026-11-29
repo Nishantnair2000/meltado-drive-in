@@ -4,6 +4,8 @@
   const cfg = window.APP_CONFIG || {};
   const MENU = window.MENU || [];
   const $ = (s, r = document) => r.querySelector(s);
+  const ORDER_WINDOW_MS = 6 * 3600e3;   // orders older than 6 h drop off "Your orders"
+  const CART_TTL_MS = 3 * 3600e3;       // a cart untouched for 3 h is cleared
 
   const ITEMS = new Map();
   MENU.forEach((c) => c.items.forEach((i) => ITEMS.set(i.id, { ...i, category: c.name })));
@@ -11,12 +13,34 @@
   const state = {
     settings: null,
     pos: null, // {lat,lng,accuracy,distance,skipped}
-    cart: new Map(safeStore.get("meltado_cart", [])),
+    cart: loadCart(),
     details: safeStore.get("meltado_details", {}),
     notes: "",
     orders: loadOrders(), // one entry per order sent from this phone, newest first
     pollTimer: null,
   };
+
+  function loadCart() {
+    const at = safeStore.get("meltado_cart_at", 0);
+    if (!at || Date.now() - at > CART_TTL_MS) { safeStore.del("meltado_cart"); return new Map(); }
+    return new Map(safeStore.get("meltado_cart", []));
+  }
+  // Server orders (find_my_orders / tracking link) -> the shape the cards use
+  const fromServer = (r) => ({
+    order_id: r.order_id, status_token: r.status_token, order_no: r.order_no, status: r.status,
+    at: Date.parse(r.created_at) || Date.now(), total: r.est_total || 0,
+    items: (Array.isArray(r.items) ? r.items : []).map((i) => ({ name: i.name, qty: i.qty })),
+  });
+  function mergeOrders(list) {
+    let added = 0;
+    list.forEach((o) => {
+      const cur = state.orders.find((x) => x.order_id === o.order_id);
+      if (cur) Object.assign(cur, o); else { state.orders.push(o); added++; }
+    });
+    state.orders.sort((a, b) => b.at - a.at);
+    saveOrders();
+    return added;
+  }
 
   function loadOrders() {
     let list = safeStore.get("meltado_orders", null);
@@ -25,7 +49,7 @@
       list = old ? [{ ...old, status: "new", items: [], total: 0 }] : [];
       safeStore.del("meltado_active_order");
     }
-    return list.filter((o) => Date.now() - (o.at || 0) < 12 * 3600e3);
+    return list.filter((o) => Date.now() - (o.at || 0) < ORDER_WINDOW_MS);
   }
   const saveOrders = () => safeStore.set("meltado_orders", state.orders);
 
@@ -96,7 +120,18 @@
   function show(id) {
     $("#cartbar").classList.toggle("hidden", id !== "menu" || cartCount() === 0);
   }
-  const saveCart = () => safeStore.set("meltado_cart", [...state.cart.entries()]);
+  const saveCart = () => { safeStore.set("meltado_cart", [...state.cart.entries()]); safeStore.set("meltado_cart_at", Date.now()); };
+  // Keep a restored cart in line with today's menu: drop removed items, use current prices.
+  function syncCartWithMenu() {
+    let changed = false;
+    state.cart.forEach((l, k) => {
+      const item = ITEMS.get(l.itemId);
+      if (!item) { state.cart.delete(k); changed = true; return; }
+      const unit = item.price + l.options.reduce((s, o) => s + (o.price || 0), 0);
+      if (unit !== l.unitPrice || l.name !== item.name) { l.unitPrice = unit; l.base = item.price; l.name = item.name; changed = true; }
+    });
+    if (changed) safeStore.set("meltado_cart", [...state.cart.entries()]);
+  }
 
   // =====================================================================
   //  LOCATION — asked only when the customer taps "Review order"
@@ -111,12 +146,12 @@
   }
 
   // Resolves {ok:true} or {ok:false, kind:"warn"|"bad", html}
-  async function locateCustomer() {
+  async function locateCustomer({ ignoreClosed = false } = {}) {
     try {
       if (!state.settings) state.settings = await backend.getPublicSettings();
     } catch { return { ok: false, kind: "bad", html: window.App.errorMessage("NETWORK") }; }
     const s = state.settings;
-    if (!s.accepting_orders) return { ok: false, kind: "bad", html: window.App.errorMessage("CLOSED") };
+    if (!s.accepting_orders && !ignoreClosed) return { ok: false, kind: "bad", html: window.App.errorMessage("CLOSED") };
     if (state.pos && (state.pos.skipped || Date.now() - state.pos.at < POS_FRESH_MS)) return { ok: true };
     try {
       const pos = await Geo.getBestPosition();
@@ -394,7 +429,7 @@
         <label class="field"><span>Where are you parked? <small>(optional landmark)</small></span>
           <input id="fLandmark" maxlength="140" value="${esc(d.landmark || "")}" placeholder="e.g. opposite the pharmacy"></label>
       </form>
-      <p class="loc-note">When you tap <b>Review order</b>, we'll ask for your location so the waiter can find your car. Orders are accepted only within 500 m of the cafe.</p>
+      <p class="loc-note">When you tap <b>Review order</b>, we'll ask for your location so the waiter can find your car. Orders are accepted only within ${fmtDist((state.settings && state.settings.radius_m) || cfg.RADIUS_M || 50)} of the cafe.</p>
       <div id="locBox" class="loc-box hidden" role="status"></div>
       <button class="btn orange block" id="reviewBtn">Review order</button>`);
 
@@ -555,7 +590,7 @@
       MENU.forEach((c) => c.items.forEach((i) => renderCtrl(i.id)));
       updateCartBar();
       state.sending = false;
-      showSent(res.order_no);
+      showSent(state.orders[0]);
     } catch (e) {
       state.sending = false;
       const code = window.App.errorCode(e);
@@ -566,7 +601,24 @@
     }
   }
 
-  function showSent(no) {
+  function trackLink(o) {
+    return location.origin + location.pathname + "#t_" + o.order_id + "_" + o.status_token;
+  }
+  function shareButtons(o) {
+    const text = `Meltado order #${o.order_no}. Track it or confirm you've received it here: ${trackLink(o)}`;
+    return `<div class="share-row">
+      <a class="btn ghost small" href="https://wa.me/?text=${encodeURIComponent(text)}" target="_blank" rel="noopener">Send link to my WhatsApp</a>
+      <button class="btn ghost small" type="button" data-copy="${esc(trackLink(o))}">Copy link</button>
+    </div>`;
+  }
+  document.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-copy]"); if (!b) return;
+    try { await navigator.clipboard.writeText(b.dataset.copy); toast("Link copied"); }
+    catch { toast("Couldn't copy. Use the WhatsApp button instead.", true); }
+  });
+
+  function showSent(o) {
+    const no = o.order_no;
     const sheet = openModal(`
       <div class="sent">
         <div class="tick"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><path d="M8 17.5l6 6L26 11" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
@@ -575,6 +627,8 @@
         <div class="eyebrow">Order number</div>
         <div class="ordno">#${esc(no)}</div>
         <p class="pay-note">Stay parked where you are. A waiter will bring this order and its bill to your car. You can follow it under <b>Your orders</b>, and keep ordering if you'd like more.</p>
+        <p class="pay-note">If you switch browser or phone, open this link to see the order again:</p>
+        ${shareButtons(o)}
         <button class="btn orange block" id="okBtn">OK</button>
       </div>`, { dismissable: false, onBack: () => showOrders() });
     $("#okBtn", sheet).onclick = () => { closeModal(); showOrders(); };
@@ -622,7 +676,8 @@
     $("#ordersCount").textContent = active;
     $("#ordersCount").classList.toggle("hidden", !active);
     if (!list.length) {
-      box.innerHTML = `<div class="orders-empty"><h3>No orders yet</h3>Orders you send will show up here, each with its own status.<br><br><button class="btn" data-goto="menu">Browse the menu</button></div>`;
+      box.innerHTML = `<div class="orders-empty"><h3>No orders yet</h3>Orders you send will show up here, each with its own status.<br><br><button class="btn" data-goto="menu">Browse the menu</button>
+        <p class="find-hint">Ordered on another browser or phone?<br><button class="btn link" data-act="find">Find my orders</button></p></div>`;
       return;
     }
     box.innerHTML = `
@@ -638,10 +693,11 @@
           <div class="ohint">${hint}</div>
           ${o.status === "out_for_delivery" ? `<button class="btn orange block" data-act="received">I've received order #${esc(o.order_no)}</button>` : ""}
           <div class="ometa"><span>Placed ${timeText(o.at)}${o.total ? " · " + rupees(o.total) : ""}</span>
-            ${isFinal(o.status) ? `<button data-act="hide">Hide</button>` : ""}</div>
+            ${isFinal(o.status) ? `<button data-act="hide">Hide</button>` : `<button data-act="share">Save link</button>`}</div>
         </article>`;
       }).join("")}
-      <p class="pay-note">Each order is brought and billed separately. Pay by UPI to the waiter for each one.</p>`;
+      <p class="pay-note">Each order is brought and billed separately. Pay by UPI to the waiter for each one.</p>
+      <p class="find-hint">Missing an order you placed on another browser? <button class="btn link" data-act="find">Find my orders</button></p>`;
   }
 
   function showOrders() {
@@ -682,12 +738,17 @@
 
   $("#myOrders").addEventListener("click", (e) => {
     if (e.target.closest("[data-goto=menu]")) { setView("menu"); return; }
+    if (e.target.closest("[data-act=find]")) { openFind(); return; }
     const b = e.target.closest("button[data-act]"); if (!b) return;
     const o = state.orders.find((x) => x.order_id === b.closest(".ocard").dataset.id); if (!o) return;
     if (b.dataset.act === "hide") {
       state.orders = state.orders.filter((x) => x !== o); saveOrders(); renderOrders(); return;
     }
     if (b.dataset.act === "received") confirmReceived(o);
+    if (b.dataset.act === "share") {
+      const sheet = openModal(`<h2>Save order #${esc(o.order_no)}</h2>
+        <p class="sub">Open this link in any browser or phone to see this order and confirm when you receive it.</p>${shareButtons(o)}`);
+    }
   });
 
   function confirmReceived(o) {
@@ -716,6 +777,81 @@
   backend.onCustomerUpdate(pollOrders);
 
   // =====================================================================
+  //  FIND MY ORDERS (another browser/phone) — phone + last 4 of car, no OTP
+  // =====================================================================
+  function openFind() {
+    const d = state.details || {};
+    const sheet = openModal(`
+      <h2>Find my orders</h2>
+      <p class="sub">Enter the phone number and car number you used. We'll show your orders from the last 6 hours.</p>
+      <form id="findForm" novalidate>
+        <label class="field" data-f="phone"><span>Phone number</span>
+          <div class="prefix"><b>+91</b><input id="qPhone" type="tel" inputmode="numeric" maxlength="10" autocomplete="tel-national" value="${esc(d.phone || "")}" placeholder="10-digit mobile"></div>
+          <div class="err">Enter a valid 10-digit mobile number.</div></label>
+        <label class="field" data-f="last4"><span>Last 4 characters of car number</span>
+          <input id="qLast4" maxlength="4" autocapitalize="characters" value="${esc(d.car_last4 || "")}" placeholder="e.g. 4521" style="text-transform:uppercase;letter-spacing:.3em;font-weight:800">
+          <div class="err">Enter the last 4 characters of your number plate.</div></label>
+      </form>
+      <p class="loc-note">We'll check you're parked near the cafe before showing orders.</p>
+      <div id="findBox" class="loc-box hidden" role="status"></div>
+      <button class="btn orange block" id="findBtn">Find my orders</button>`);
+    $("#qPhone", sheet).addEventListener("input", (e) => { e.target.value = e.target.value.replace(/\D/g, "").slice(0, 10); });
+    $("#qLast4", sheet).addEventListener("input", (e) => { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4); });
+    $("#findBtn", sheet).onclick = async (e) => {
+      const phone = $("#qPhone", sheet).value.trim(), last4 = $("#qLast4", sheet).value.trim().toUpperCase();
+      const okPhone = /^[6-9]\d{9}$/.test(phone), okLast4 = /^[A-Z0-9]{4}$/.test(last4);
+      sheet.querySelector('[data-f="phone"]').classList.toggle("invalid", !okPhone);
+      sheet.querySelector('[data-f="last4"]').classList.toggle("invalid", !okLast4);
+      if (!okPhone || !okLast4) return;
+      const btn = e.currentTarget, box = $("#findBox", sheet);
+      btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Checking your location…';
+      box.className = "loc-box info"; box.textContent = "Getting your location…";
+      const loc = await locateCustomer({ ignoreClosed: true });
+      if (!sheet.isConnected) return;
+      const show = (kind, html) => {
+        box.className = "loc-box " + kind; box.innerHTML = html;
+        btn.disabled = false; btn.textContent = "Find my orders";
+      };
+      if (!loc.ok) {
+        show(loc.kind, loc.html + (DEMO ? '<button type="button" class="btn link" id="findSkip">Demo only: continue without location</button>' : ""));
+        const skip = $("#findSkip", sheet);
+        if (skip) skip.onclick = () => { useDemoLocation(); btn.click(); };
+        return;
+      }
+      btn.innerHTML = '<span class="spinner"></span> Looking up your orders…';
+      try {
+        const res = await backend.findMyOrders({
+          phone, car_last4: last4, lat: state.pos.lat, lng: state.pos.lng,
+          skipped_location: !!state.pos.skipped, device_id: window.App.deviceId(),
+        });
+        if (!res || !res.length) {
+          show("warn", "No orders found for that phone number and car number in the last 6 hours. Check both and try again, or ask a waiter.");
+          return;
+        }
+        mergeOrders(res.map(fromServer));
+        state.details = { ...state.details, phone, car_last4: last4 }; safeStore.set("meltado_details", state.details);
+        closeModal(); showOrders();
+        toast(`Found ${res.length} order${res.length === 1 ? "" : "s"}`);
+      } catch (err) {
+        show("bad", esc(window.App.errorMessage(err)));
+      }
+    };
+  }
+
+  // Tracking link: index.html#t_<order id>_<secret token> opens that order in any browser.
+  async function openTrackingLink() {
+    const m = /^#t_([0-9a-f-]{36})_([0-9a-f-]{36})$/i.exec(location.hash || "");
+    if (!m) return;
+    history.replaceState(null, "", location.pathname + location.search); // keep the token out of history
+    try {
+      const r = await backend.getOrderStatus(m[1], m[2]);
+      if (!r) { toast("That order link isn't valid any more.", true); return; }
+      mergeOrders([fromServer({ ...r, order_id: m[1], status_token: m[2] })]);
+      showOrders();
+    } catch (err) { toast(window.App.errorMessage(err), true); }
+  }
+
+  // =====================================================================
   //  INIT
   // =====================================================================
   $("#cartBtn").onclick = openCart;
@@ -725,8 +861,11 @@
     state.settings = s;
     $("#closedBanner").classList.toggle("hidden", !!s.accepting_orders);
   }).catch(() => {});
+  syncCartWithMenu();
   renderMenu();
   setupSearch();
+  openTrackingLink();
+  window.addEventListener("hashchange", openTrackingLink); // link opened while the app is already open
   updateCartBar();
   renderOrders();
   if (state.orders.some((o) => !isFinal(o.status))) startPolling();
